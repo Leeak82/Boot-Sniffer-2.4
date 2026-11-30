@@ -23,18 +23,19 @@ It only reads what the board reports.
 2. Sends `SCAN 15`, collects the board's per-AP beacon facts.
 3. Groups the results into findings:
    - **EXPLOITABLE** — an attacker can act on this now
-     (open network, WEP, outdated WPA/TKIP, WPS enabled,
-     deauth-vulnerable because PMF is not Required).
+     (open network, WEP, outdated WPA/TKIP, WPS enabled
+     (Configured and unlocked), deauth-vulnerable because PMF is
+     not Required).
    - **PROTECT BETTER** — not immediately exploitable, harden it
      (WPA2-only with PMF required, WPA2/WPA3 transition mode,
-     Enhanced Open).
+     Enhanced Open, WPS advertised but locked or unconfigured).
    - APs with no findings are counted as clean in the footer
      (`N APs scanned, M clean`) and are still viewable under
      **All APs**.
 4. Each AP has a detail view: SSID, BSSID, channel, signal,
-   encryption, PMF capable/required, BIP, WPS on/off, clients seen,
-   an explicit **Deauth-immune: YES/NO** verdict, and each finding
-   with its plain-language fix.
+   encryption, PMF capable/required, BIP, WPS on / advertised /
+   off, clients seen, an explicit **Deauth-immune: YES/NO** verdict,
+   and each finding with its plain-language fix.
 
 The deauth-immunity rule is: **an AP is deauth-immune iff MFPR == 1**
 (PMF Required, from the RSN IE). See `../firmware/README.md` for the
@@ -111,7 +112,7 @@ Apps → GPIO → Boot Sniffer 2.4.
 AP line:
 
 ```
-AP|<bssid>|<ssid_b64>|<ch>|<rssi>|<enc>|<mfpc>|<mfpr>|<bip>|<wps>|<clients>
+AP|<bssid>|<ssid_b64>|<ch>|<rssi>|<enc>|<mfpc>|<mfpr>|<bip>|<wps>|<clients>|<wps_adv>
 ```
 
 - `bssid`: lowercase hex with colons, e.g. `aa:bb:cc:dd:ee:ff`
@@ -119,9 +120,13 @@ AP|<bssid>|<ssid_b64>|<ch>|<rssi>|<enc>|<mfpc>|<mfpr>|<bip>|<wps>|<clients>
   empty = hidden SSID. The app base64-decodes it for display and
   replaces non-printable bytes with `?`.
 - `enc`: `OPEN WEP WPA WPA2 WPA2-ENT WPA3 WPA3-ENT WPA2-WPA3 OWE`
-- `mfpc mfpr bip wps`: `0`/`1`. MFPC = PMF capable, MFPR = PMF
+- `mfpc mfpr bip wps wps_adv`: `0`/`1`. MFPC = PMF capable, MFPR = PMF
   required (RSN IE Capabilities bits 6/7). `bip` = BIP group
-  management cipher present.
+  management cipher present. `wps` = 1 only when the board confirmed
+  WPS is Configured and not locked (the PIN is actually usable).
+  `wps_adv` = 1 when the AP advertises WPS but it is locked or
+  unconfigured. The 12th field is optional: 11-field lines from older
+  firmware parse with `wps_adv` = 0.
 - `clients`: distinct client MACs seen on that AP (shown in the
   detail view; never creates a finding by itself).
 
@@ -134,11 +139,12 @@ Full spec: `../firmware/README.md`.
 | Open network | Exploitable | `enc == OPEN` |
 | WEP is broken | Exploitable | `enc == WEP` |
 | Outdated WPA / TKIP | Exploitable | `enc == WPA` |
-| WPS enabled | Exploitable | `wps == 1` |
+| WPS enabled | Exploitable | `wps == 1` (Configured and unlocked — a bare WPS IE is not enough) |
 | Deauth-vulnerable | Exploitable | `mfpr == 0` and `enc` in `WPA2, WPA3, WPA2-WPA3` |
 | WPA2 only, PMF required | Protect better | `enc == WPA2` and `mfpr == 1` |
 | Transition mode | Protect better | `enc == WPA2-WPA3` and `mfpr == 1` |
 | Enhanced Open (OWE) | Protect better | `enc == OWE` |
+| WPS advertised but locked or unconfigured | Protect better | `wps_adv == 1` and `wps == 0` |
 
 An AP with MFPR == 1 and WPA3 / WPA3-ENT has no findings.
 
@@ -208,6 +214,19 @@ of malformed AP lines.
   firmware README narrowed it to `WPA2, WPA3, WPA2-WPA3`, which left
   enterprise APs with MFPR == 0 unflagged; the rule was widened and
   the host test covers WPA2-ENT/WPA3-ENT with MFPR == 0.)
+- **AKM 6 + WPS — fixed 2026-11-29:** RSN AKM 6 (PSK-SHA256) was
+  misclassified as enterprise, so an AKM-6-only AP showed as
+  `WPA2-ENT` and SAE + AKM 6 as `WPA3-ENT`; AKM 6 is now in the PSK
+  family and the other AKM types are mapped per IEEE 802.11-2020
+  Table 9-151 (hostapd). The WPS finding no longer fires on any WPS
+  IE in a beacon: the board now parses the WPS State and AP Setup
+  Locked TLVs, `wps` is 1 only when WPS is Configured and not
+  locked, and an AP that only advertises WPS (locked or
+  unconfigured) reports `wps_adv` and gets a PROTECT BETTER note
+  instead. The AP line gained a 12th field (`wps_adv`); 11-field
+  lines from older firmware still parse. Host tests cover both
+  fixes, including a firmware-side test that runs the real
+  `parse_rsn_ie` / `parse_beacon_ies` against crafted IEs.
 - **Fixed 2026-11-27:** the firmware README's example AP line
   previously used `SG9tZVdJRmk=`, which base64-decodes to `HomeWIFi`.
   It now uses `SG9tZVdpRmk=` (`HomeWiFi`); the decoder was always

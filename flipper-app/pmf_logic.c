@@ -8,7 +8,10 @@
  *   enc == OPEN  -> "Open network"
  *   enc == WEP   -> "WEP is broken"
  *   enc == WPA   -> "Outdated WPA / TKIP"
- *   wps == 1     -> "WPS enabled"
+ *   wps == 1     -> "WPS enabled" (board confirmed Configured and
+ *                   unlocked — a bare WPS IE in the beacon is NOT
+ *                   enough; presence alone does not prove the PIN
+ *                   is usable)
  *   mfpr == 0 and enc in (WPA2, WPA3, WPA2-ENT, WPA3-ENT, WPA2-WPA3)
  *       -> "Deauth-vulnerable"
  *
@@ -16,6 +19,10 @@
  *   enc == WPA2 and mfpr == 1      -> "WPA2 only, PMF required"
  *   enc == WPA2-WPA3 and mfpr == 1 -> "Transition mode"
  *   enc == OWE                     -> "Enhanced Open (OWE)"
+ *   wps_adv == 1 (and wps == 0)    -> "WPS advertised but locked or
+ *                   unconfigured" (the beacon shows WPS is
+ *                   advertised, not that the PIN works — verify it
+ *                   is actually off)
  *
  * An AP with MFPR == 1 and WPA3 / WPA3-ENT has no findings (clean).
  * The client count never creates a finding by itself.
@@ -196,13 +203,25 @@ void pmf_compute_findings(PmfAp* ap) {
             "Traffic is encrypted per client, but anyone can join - use WPA3 with a password if this network should be private.",
             false);
     }
+    /* WPS advertised but the beacon shows it is locked or
+     * unconfigured, so the PIN is not provably usable. Not
+     * exploitable from this beacon — but verify WPS is actually off. */
+    if(ap->wps_adv && !ap->wps) {
+        pmf_add_finding(
+            ap,
+            "WPS advertised but locked or unconfigured",
+            "Verify WPS is actually off - the beacon only shows it is advertised, not that the PIN is active.",
+            false);
+    }
 }
 
 /* ------------------------------------------------------------------ */
 /* AP line parsing                                                     */
 /*                                                                     */
 /* AP|<bssid>|<ssid_b64>|<ch>|<rssi>|<enc>|<mfpc>|<mfpr>|<bip>|<wps>|  */
-/* <clients>                                                           */
+/* <clients>|<wps_adv>                                                */
+/* The 12th field is optional: 11-field lines from older firmware    */
+/* parse with wps_adv = false.                                        */
 /* ------------------------------------------------------------------ */
 
 static bool pmf_parse_flag(const char* s, bool* out) {
@@ -222,26 +241,27 @@ bool pmf_parse_ap_line(const char* line, PmfAp* ap) {
     if(strncmp(line, "AP|", 3) != 0) return false;
 
     /* Split into fields in place (copy first: the caller's line may be
-     * reused). 11 fields expected. */
+     * reused). 11 fields expected from older firmware, 12 from the
+     * current firmware (extra <wps_adv> field). */
     char buf[256];
     size_t line_len = strlen(line);
     if(line_len >= sizeof(buf)) return false;
     memcpy(buf, line, line_len + 1);
 
-    char* fields[11];
+    char* fields[12];
     int nfields = 0;
     char* p = buf;
     fields[nfields++] = p;
-    while(nfields < 11) {
+    while(nfields < 12) {
         char* sep = strchr(p, '|');
         if(sep == NULL) break;
         *sep = '\0';
         p = sep + 1;
         fields[nfields++] = p;
     }
-    if(nfields != 11) return false;
+    if(nfields != 11 && nfields != 12) return false;
     /* No extra '|' allowed in the last field. */
-    if(strchr(fields[10], '|') != NULL) return false;
+    if(strchr(fields[nfields - 1], '|') != NULL) return false;
 
     memset(ap, 0, sizeof(PmfAp));
 
@@ -282,6 +302,13 @@ bool pmf_parse_ap_line(const char* line, PmfAp* ap) {
     long clients = strtol(fields[10], NULL, 10);
     if(clients < 0 || clients > 255) return false;
     ap->clients = (uint8_t)clients;
+
+    /* 12th field (new firmware only): WPS advertised but locked or
+     * unconfigured. Older 11-field lines leave it false. */
+    ap->wps_adv = false;
+    if(nfields == 12) {
+        if(!pmf_parse_flag(fields[11], &ap->wps_adv)) return false;
+    }
 
     pmf_compute_findings(ap);
     return true;

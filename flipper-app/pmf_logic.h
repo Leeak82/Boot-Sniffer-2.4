@@ -6,8 +6,12 @@
  * tested without hardware (see tests/host_test.c).
  *
  * Protocol (see ../firmware/README.md, the source of truth):
- *   AP|<bssid>|<ssid_b64>|<ch>|<rssi>|<enc>|<mfpc>|<mfpr>|<bip>|<wps>|<clients>
+ *   AP|<bssid>|<ssid_b64>|<ch>|<rssi>|<enc>|<mfpc>|<mfpr>|<bip>|<wps>|<clients>|<wps_adv>
  * Deauth-immunity rule: an AP is deauth-immune iff MFPR == 1.
+ * `wps` is 1 only when the board confirmed WPS is Configured and not
+ * locked (the PIN is actually usable). `wps_adv` is 1 when the AP
+ * advertises WPS but it is locked or unconfigured. The 12th field is
+ * optional: 11-field lines from older firmware parse with wps_adv = 0.
  */
 #pragma once
 
@@ -51,7 +55,8 @@ typedef struct {
     bool mfpc;
     bool mfpr;
     bool bip;
-    bool wps;
+    bool wps; /* WPS Configured and unlocked (PIN usable), per the board */
+    bool wps_adv; /* WPS advertised but locked or unconfigured */
     uint8_t clients;
     PmfFinding findings[PMF_MAX_FINDINGS];
     uint8_t finding_count;

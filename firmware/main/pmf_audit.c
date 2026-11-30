@@ -17,14 +17,20 @@
  *   - PMF flags from the RSN IE (tag 48) Capabilities field:
  *       MFPC = bit 6 (0x40), MFPR = bit 7 (0x80) — IEEE 802.11-2020 9.4.2.24
  *   - BIP (group management cipher suite type 6) present or not
- *   - WPS present (vendor IE, OUI 00:50:F2, type 4)
+ *   - WPS: vendor IE (OUI 00:50:F2, type 4) present, with its TLV
+ *     attributes parsed — WPS State (0x1044: 1 = Unconfigured,
+ *     2 = Configured) and AP Setup Locked (0x1057: 1 = locked). The
+ *     AP line reports wps = 1 only when WPS is Configured AND not
+ *     locked (i.e. the PIN is actually usable); wps_adv = 1 when the
+ *     AP advertises WPS but it is locked or unconfigured, so the
+ *     beacon alone cannot show the PIN is attackable.
  *   - Number of distinct client MACs seen sending data frames to the AP
  *
  * Serial protocol (see firmware/README.md for the full spec):
  *   Host -> board:  "PING" / "SCAN [seconds]" / "STOP"
  *   Board -> host:  "PMF-AUDIT READY" (boot)
  *                    "PONG PMF-AUDIT 1.0"
- *                    "AP|<bssid>|<ssid_b64>|<ch>|<rssi>|<enc>|<mfpc>|<mfpr>|<bip>|<wps>|<clients>"
+ *                    "AP|<bssid>|<ssid_b64>|<ch>|<rssi>|<enc>|<mfpc>|<mfpr>|<bip>|<wps>|<clients>|<wps_adv>"
  *                    "DONE <n>"
  *                    "ERR <msg>"
  *
@@ -82,7 +88,9 @@ typedef struct {
     bool    mfpc;
     bool    mfpr;
     bool    bip;                    /* group mgmt cipher suite = BIP (type 6) */
-    bool    wps;
+    bool    wps;                    /* WPS vendor IE present */
+    bool    wps_configured;         /* WPS State attr 0x1044 == Configured (2) */
+    bool    wps_locked;             /* AP Setup Locked attr 0x1057 == 1 */
     uint8_t clients[MAX_CLIENTS_PER_AP][6];
     uint8_t client_count;
     bool    used;
@@ -185,22 +193,32 @@ static void parse_rsn_ie(const uint8_t *ie, size_t len, ap_entry_t *ap) {
     if (len - p < (size_t)akm_count * 4) return;
     for (int i = 0; i < akm_count; i++) {
         const uint8_t *akm = ie + p + (size_t)i * 4;
-        /* AKM suite: OUI 00:0F:AC + type byte. */
+        /* AKM suite: OUI 00:0F:AC + type byte (IEEE 802.11-2020
+         * Table 9-151, as implemented in hostapd wpa_common.h).
+         * AKM 6 is PSK-SHA256 — a PSK AKM, NOT 802.1X. */
         if (akm[0] == 0x00 && akm[1] == 0x0F && akm[2] == 0xAC) {
             switch (akm[3]) {
-                case 1: case 3: case 5: case 6:   /* 802.1X family */
+                case 1: case 3: case 5:           /* 802.1X family */
+                case 11: case 12: case 13:        /* Suite-B / CNSA / FT 802.1X SHA-384 */
+                case 14: case 15: case 16: case 17: /* FILS family (802.1X) */
+                case 22: case 23:                 /* 802.1X SHA-384 / FT 802.1X SHA-384 */
                     ap->akm_ent = true;
                     break;
-                case 2: case 4:                   /* PSK family */
+                case 2: case 4: case 6:           /* PSK family (6 = PSK-SHA256) */
+                case 19: case 20:                 /* FT-PSK / PSK with SHA-384 */
                     ap->akm_psk = true;
                     break;
-                case 8: case 9: case 24:          /* SAE family */
+                case 8: case 9:                   /* SAE family */
+                case 24: case 25:                 /* SAE EXT KEY / FT SAE EXT KEY */
                     ap->akm_sae = true;
                     break;
                 case 18:                          /* OWE */
                     ap->akm_owe = true;
                     break;
                 default:
+                    /* 7 = TDLS, 10 = AP-PEER-KEY, 21 = PASN: not an
+                     * infrastructure association AKM; leave
+                     * unclassified (falls to the "WPA2" default label). */
                     break;
             }
         }
@@ -228,6 +246,32 @@ static void parse_rsn_ie(const uint8_t *ie, size_t len, ap_entry_t *ap) {
     }
 }
 
+/*
+ * Parse the TLV attributes inside a WPS vendor IE body (bytes after the
+ * 4-byte OUI+type). TLV: Type (2, big-endian) | Length (2, big-endian) |
+ * Value. Only two attributes matter here (Wi-Fi Simple Configuration):
+ *   0x1044 WPS State: 1 byte, 1 = Unconfigured, 2 = Configured.
+ *   0x1057 AP Setup Locked: 1 byte, 1 = locked (PIN unusable).
+ * A missing State attribute means "not confirmed configured"; a missing
+ * Locked attribute means "not locked". Every step is bounds checked; a
+ * truncated attribute just stops the walk.
+ */
+static void parse_wps_ie(const uint8_t *tlv, size_t len, ap_entry_t *ap) {
+    size_t p = 0;
+    while (p + 4 <= len) {
+        uint16_t type = (uint16_t)((tlv[p] << 8) | tlv[p + 1]);
+        uint16_t alen = (uint16_t)((tlv[p + 2] << 8) | tlv[p + 3]);
+        if (p + 4 + alen > len) break;   /* truncated attribute: stop */
+        const uint8_t *val = tlv + p + 4;
+        if (type == 0x1044 && alen >= 1) {
+            ap->wps_configured = (val[0] == 2);
+        } else if (type == 0x1057 && alen >= 1) {
+            ap->wps_locked = (val[0] == 1);
+        }
+        p += 4 + alen;
+    }
+}
+
 /* Walk the tagged IEs of a beacon body. `ies` points at the first IE. */
 static void parse_beacon_ies(const uint8_t *ies, size_t len, ap_entry_t *ap) {
     size_t p = 0;
@@ -249,7 +293,10 @@ static void parse_beacon_ies(const uint8_t *ies, size_t len, ap_entry_t *ap) {
             case 221: /* vendor-specific */
                 if (ilen >= 4 && body[0] == 0x00 && body[1] == 0x50 && body[2] == 0xF2) {
                     if (body[3] == 0x01) ap->has_wpa = true;  /* WPA IE */
-                    if (body[3] == 0x04) ap->wps = true;      /* WPS IE */
+                    if (body[3] == 0x04) {                   /* WPS IE */
+                        ap->wps = true;
+                        parse_wps_ie(body + 4, ilen - 4, ap);
+                    }
                 }
                 break;
             default:
@@ -347,11 +394,17 @@ static void print_ap_line(const ap_entry_t *ap) {
              ap->bssid[0], ap->bssid[1], ap->bssid[2],
              ap->bssid[3], ap->bssid[4], ap->bssid[5]);
     b64_encode(ap->ssid, ap->ssid_len, ssid_b64, sizeof(ssid_b64));
-    printf("AP|%s|%s|%d|%d|%s|%d|%d|%d|%d|%d\n",
+    /* wps = 1 only when WPS is Configured AND not locked (the PIN is
+     * actually usable). wps_adv = 1 when the AP advertises WPS but it
+     * is locked or unconfigured, so the beacon alone cannot show the
+     * PIN is attackable. The two are mutually exclusive. */
+    bool wps_live = ap->wps && ap->wps_configured && !ap->wps_locked;
+    bool wps_adv = ap->wps && !wps_live;
+    printf("AP|%s|%s|%d|%d|%s|%d|%d|%d|%d|%d|%d\n",
            bssid_str, ssid_b64, ap->channel, (int)ap->rssi,
            encryption_string(ap),
            ap->mfpc ? 1 : 0, ap->mfpr ? 1 : 0, ap->bip ? 1 : 0,
-           ap->wps ? 1 : 0, ap->client_count);
+           wps_live ? 1 : 0, ap->client_count, wps_adv ? 1 : 0);
     fflush(stdout);
 }
 

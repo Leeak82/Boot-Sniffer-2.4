@@ -690,7 +690,8 @@ static void pmf_build_detail_text(PmfAuditApp* app, uint8_t ap_index) {
     pmf_text_append(dst, sizeof(app->info_text), &pos, buf);
     snprintf(buf, sizeof(buf), "BIP: %s\n", ap->bip ? "yes" : "no");
     pmf_text_append(dst, sizeof(app->info_text), &pos, buf);
-    snprintf(buf, sizeof(buf), "WPS: %s\n", ap->wps ? "on" : "off");
+    snprintf(buf, sizeof(buf), "WPS: %s\n",
+             ap->wps ? "on" : (ap->wps_adv ? "advertised" : "off"));
     pmf_text_append(dst, sizeof(app->info_text), &pos, buf);
     snprintf(buf, sizeof(buf), "Clients seen: %d\n", ap->clients);
     pmf_text_append(dst, sizeof(app->info_text), &pos, buf);

@@ -37,20 +37,20 @@ static void test_b64(void) {
 
 static void test_parse_example_from_firmware_readme(void) {
     PmfAp ap;
-    /* Example straight from ../firmware/README.md. */
-    CHECK(pmf_parse_ap_line("AP|aa:bb:cc:dd:ee:ff|SG9tZVdpRmk=|6|-42|WPA2|1|0|1|0|3", &ap),
+    /* Example straight from ../firmware/README.md (12-field line). */
+    CHECK(pmf_parse_ap_line("AP|aa:bb:cc:dd:ee:ff|SG9tZVdpRmk=|6|-42|WPA2|1|0|1|0|3|0", &ap),
           "readme example parses");
     CHECK(strcmp(ap.bssid, "aa:bb:cc:dd:ee:ff") == 0, "readme bssid");
     CHECK(strcmp(ap.ssid, "HomeWiFi") == 0 && !ap.hidden, "readme ssid");
     CHECK(ap.channel == 6 && ap.rssi == -42, "readme ch/rssi");
     CHECK(ap.enc == PmfEncWpa2, "readme enc");
-    CHECK(ap.mfpc && !ap.mfpr && ap.bip && !ap.wps, "readme flags");
+    CHECK(ap.mfpc && !ap.mfpr && ap.bip && !ap.wps && !ap.wps_adv, "readme flags");
     CHECK(ap.clients == 3, "readme clients");
     CHECK(ap.finding_count == 1 && ap.exploitable_count == 1 &&
               strcmp(ap.findings[0].label, "Deauth-vulnerable") == 0,
           "readme example is Deauth-vulnerable");
 
-    CHECK(pmf_parse_ap_line("AP|11:22:33:44:55:66||1|-71|OPEN|0|0|0|0|0", &ap),
+    CHECK(pmf_parse_ap_line("AP|11:22:33:44:55:66||1|-71|OPEN|0|0|0|0|0|0", &ap),
           "readme hidden open parses");
     CHECK(ap.hidden && ap.ssid[0] == '\0', "hidden ssid");
     CHECK(ap.enc == PmfEncOpen, "hidden open enc");
@@ -128,12 +128,45 @@ static void test_findings_matrix(void) {
     CHECK(ap.finding_count == 1 && strcmp(ap.findings[0].label, "Outdated WPA / TKIP") == 0,
           "WPA finding");
 
-    /* WPS on a clean WPA2/MFPR=1 AP adds an exploitable finding. */
-    CHECK(pmf_parse_ap_line("AP|aa:bb:cc:dd:ee:0a|V1BBMw==|6|-50|WPA2|1|1|1|1|0", &ap),
-          "wps parses");
+    /* WPS configured + unlocked (new 12-field line, wps=1, wps_adv=0)
+     * adds an exploitable finding on a clean WPA2/MFPR=1 AP. */
+    CHECK(pmf_parse_ap_line("AP|aa:bb:cc:dd:ee:0a|V1BBMw==|6|-50|WPA2|1|1|1|1|0|0", &ap),
+          "wps configured+unlocked parses");
+    CHECK(ap.wps && !ap.wps_adv, "wps configured+unlocked flags parsed");
     CHECK(ap.finding_count == 2 && ap.exploitable_count == 1 &&
               strcmp(ap.findings[0].label, "WPS enabled") == 0,
-          "WPS adds exploitable finding on top of protect-better");
+          "WPS configured+unlocked is exploitable");
+
+    /* WPS locked (wps=0, wps_adv=1) -> PROTECT BETTER only. */
+    CHECK(pmf_parse_ap_line("AP|aa:bb:cc:dd:ee:0d|V1BBMw==|6|-50|WPA2|1|1|1|0|0|1", &ap),
+          "wps locked parses");
+    CHECK(!ap.wps && ap.wps_adv, "wps locked flags parsed");
+    CHECK(ap.finding_count == 2 && ap.exploitable_count == 0 &&
+              strcmp(ap.findings[1].label, "WPS advertised but locked or unconfigured") == 0,
+          "WPS locked is protect-better only");
+
+    /* WPS unconfigured: same wire shape as locked (the distinction is
+     * firmware-side TLV state, not visible on the wire) -> same result. */
+    CHECK(pmf_parse_ap_line("AP|aa:bb:cc:dd:ee:0e|V1BBMw==|6|-50|WPA2|1|1|1|0|0|1", &ap),
+          "wps unconfigured parses");
+    CHECK(ap.finding_count == 2 && ap.exploitable_count == 0 &&
+              strcmp(ap.findings[1].label, "WPS advertised but locked or unconfigured") == 0,
+          "WPS unconfigured is protect-better only");
+
+    /* WPS advertised on an otherwise clean WPA3/MFPR=1 AP: exactly one
+     * protect-better finding, the AP is not exploitable. */
+    CHECK(pmf_parse_ap_line("AP|aa:bb:cc:dd:ee:0f|V1BBMw==|6|-50|WPA3|1|1|1|0|0|1", &ap),
+          "wps advertised on clean wpa3 parses");
+    CHECK(ap.finding_count == 1 && ap.exploitable_count == 0 &&
+              strcmp(ap.findings[0].label, "WPS advertised but locked or unconfigured") == 0,
+          "WPS advertised on clean AP is protect-better only");
+
+    /* 11-field line from older firmware: wps=1 still means exploitable,
+     * wps_adv defaults to false. */
+    CHECK(pmf_parse_ap_line("AP|aa:bb:cc:dd:ee:10|V1BBMw==|6|-50|WPA2|1|1|1|1|0", &ap),
+          "old 11-field wps parses");
+    CHECK(ap.wps && !ap.wps_adv && ap.exploitable_count == 1,
+          "old 11-field wps is exploitable, wps_adv false");
 
     /* Clients never create a finding by themselves. */
     CHECK(pmf_parse_ap_line("AP|aa:bb:cc:dd:ee:0b|V1BBMw==|6|-50|WPA3|1|1|1|0|8", &ap),
@@ -150,7 +183,8 @@ static void test_findings_matrix(void) {
 
 static void test_malformed(void) {
     check_ap("AP|aa:bb:cc:dd:ee:ff|SG9tZVdJRmk=|6|-42|WPA2|1|0|1|0", false); /* 10 fields */
-    check_ap("AP|aa:bb:cc:dd:ee:ff|SG9tZVdJRmk=|6|-42|WPA2|1|0|1|0|3|extra", false); /* 12 fields */
+    check_ap("AP|aa:bb:cc:dd:ee:ff|SG9tZVdJRmk=|6|-42|WPA2|1|0|1|0|3|extra", false); /* 12th field not a flag */
+    check_ap("AP|aa:bb:cc:dd:ee:ff|SG9tZVdJRmk=|6|-42|WPA2|1|0|1|0|3|0|extra", false); /* 13 fields */
     check_ap("XX|aa:bb:cc:dd:ee:ff|SG9tZVdJRmk=|6|-42|WPA2|1|0|1|0|3", false); /* bad prefix */
     check_ap("AP|aabbccddeeff|SG9tZVdJRmk=|6|-42|WPA2|1|0|1|0|3", false); /* bad bssid */
     check_ap("AP|aa:bb:cc:dd:ee:ff|SG9tZVdJRmk=|99|-42|WPA2|1|0|1|0|3", false); /* bad channel */
